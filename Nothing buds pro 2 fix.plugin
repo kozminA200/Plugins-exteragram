@@ -1,0 +1,708 @@
+from typing import Any, List
+
+from android.app import PendingIntent
+from android.content import ClipData, ComponentName, Context, Intent
+from android.media import AudioManager
+from android.media.session import PlaybackState
+from android.os import Build
+from android_utils import run_on_ui_thread
+from base_plugin import BasePlugin, MethodHook
+from client_utils import (
+    get_last_fragment,
+    get_media_controller,
+    get_notification_center,
+)
+from hook_utils import find_class
+from java import dynamic_proxy
+from java.lang import Class as JClass, System
+from org.telegram.messenger import ApplicationLoader, NotificationCenter
+from ui.alert import AlertDialogBuilder
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Switch, Text
+
+__id__ = "bt_media_fix"
+__name__ = "BT Media Fix & Diag"
+__description__ = "Фикс кнопок Bluetooth-наушников с автоотключением во время звонков и ГС"
+__author__ = "@helper"
+__version__ = "1.0.4"
+__app_version__ = ">=12.5.1"
+__category__ = "media"
+
+RECEIVER_CLASS = "org.telegram.messenger.MusicPlayerReceiver"
+SERVICE_CLASS = "org.telegram.messenger.MusicPlayerService"
+VOIP_SERVICE_CLASS = "org.telegram.messenger.voip.VoIPService"
+VOIP_BASE_CLASS = "org.telegram.messenger.voip.VoIPBaseService"
+
+ALL_ACTIONS = (
+    getattr(PlaybackState, "ACTION_STOP", 1)
+    | getattr(PlaybackState, "ACTION_PAUSE", 2)
+    | getattr(PlaybackState, "ACTION_PLAY", 4)
+    | getattr(PlaybackState, "ACTION_SKIP_TO_PREVIOUS", 16)
+    | getattr(PlaybackState, "ACTION_SKIP_TO_NEXT", 32)
+    | getattr(PlaybackState, "ACTION_SEEK_TO", 256)
+    | getattr(PlaybackState, "ACTION_PLAY_PAUSE", 512)
+)
+
+
+class _VoIPHook(MethodHook):
+    def __init__(self, plugin, method_name: str):
+        self.plugin = plugin
+        self.method_name = method_name
+
+    def before_hooked_method(self, param):
+        try:
+            if self.method_name in ("onCreate", "onStartCommand"):
+                if not self.plugin.voip_lifecycle_active:
+                    self.plugin.add_log(f"VoIP enter ({self.method_name})")
+                self.plugin.voip_lifecycle_active = True
+        except Exception:
+            pass
+
+    def after_hooked_method(self, param):
+        try:
+            if self.method_name == "onStartCommand":
+                if not self.plugin._has_voip_instance():
+                    self.plugin.voip_lifecycle_active = False
+            elif self.method_name == "onDestroy":
+                if not self.plugin._has_voip_instance():
+                    self.plugin.voip_lifecycle_active = False
+                    self.plugin.nc_call_active = False
+                    self.plugin.add_log("VoIP exit (onDestroy)")
+        except Exception:
+            pass
+
+
+class _ServiceHook(MethodHook):
+    def __init__(self, plugin, method_name: str):
+        self.plugin = plugin
+        self.method_name = method_name
+
+    def after_hooked_method(self, param):
+        try:
+            if self.method_name == "onDestroy":
+                self.plugin.service_ref = None
+                self.plugin.add_log("Service: onDestroy")
+                return
+
+            if param.thisObject is not None:
+                self.plugin.service_ref = param.thisObject
+                self.plugin.service_hits += 1
+                if self.method_name in ("onCreate", "onStartCommand"):
+                    self.plugin.add_log(f"Service: {self.method_name}")
+                if self.plugin.is_in_call():
+                    return
+                if self.plugin.get_setting("autofix_enabled", True):
+                    self.plugin.apply_fix(silent=True)
+        except Exception as e:
+            self.plugin.add_log(f"ServiceHook err ({self.method_name}): {e}")
+
+
+class _ReceiverHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            if self.plugin.is_in_call():
+                return
+            self.plugin.receiver_hits += 1
+            intent = param.args[1] if param.args and len(param.args) > 1 else None
+            action = intent.getAction() if intent else "None"
+            extra = ""
+            if intent and intent.hasExtra("android.intent.extra.KEY_EVENT"):
+                ev = intent.getParcelableExtra("android.intent.extra.KEY_EVENT")
+                extra = f" | key={ev.getKeyCode()} act={ev.getAction()}" if ev else ""
+            self.plugin.add_log(f"Receiver: {action}{extra}")
+        except Exception as e:
+            self.plugin.add_log(f"ReceiverHook err: {e}")
+
+
+class _CallbackHook(MethodHook):
+    def __init__(self, plugin, method_name: str):
+        self.plugin = plugin
+        self.method_name = method_name
+
+    def before_hooked_method(self, param):
+        try:
+            if self.plugin.is_in_call():
+                return
+            self.plugin.cb_hits += 1
+            info = f"CB.{self.method_name}"
+            if self.method_name == "onMediaButtonEvent" and param.args and param.args[0] is not None:
+                intent = param.args[0]
+                if intent.hasExtra("android.intent.extra.KEY_EVENT"):
+                    ev = intent.getParcelableExtra("android.intent.extra.KEY_EVENT")
+                    if ev:
+                        info += f"(key={ev.getKeyCode()},act={ev.getAction()})"
+            self.plugin.add_log(info)
+        except Exception as e:
+            self.plugin.add_log(f"CBHook before err: {e}")
+
+    def after_hooked_method(self, param):
+        try:
+            if self.plugin.is_in_call():
+                return
+            if not self.plugin.get_setting("force_cb", True):
+                return
+            if self.method_name == "onMediaButtonEvent" and param.args and param.args[0] is not None:
+                res = param.getResult()
+                if res is False:
+                    intent = param.args[0]
+                    ev = intent.getParcelableExtra("android.intent.extra.KEY_EVENT")
+                    if ev and ev.getAction() == 0:  # KeyEvent.ACTION_DOWN
+                        if self.plugin.handle_keycode(ev.getKeyCode()):
+                            param.setResult(True)
+                            self.plugin.add_log(f"Forced key={ev.getKeyCode()}")
+        except Exception as e:
+            self.plugin.add_log(f"CBHook after err: {e}")
+
+
+class _MediaSessionHook(MethodHook):
+    def __init__(self, plugin, method_name: str):
+        self.plugin = plugin
+        self.method_name = method_name
+
+    def before_hooked_method(self, param):
+        try:
+            obj = param.thisObject
+
+            # Режим звонка/ГС: если это setCallback во время звонка или VoIP-класс — запоминаем сессию в игнор
+            if self.method_name == "setCallback" and param.args:
+                cb = param.args[0]
+                if cb is None:
+                    if not self.plugin.is_in_call() and not self.plugin.is_voip_session(obj):
+                        self.plugin.cb_class = "None (NULL!)"
+                        self.plugin.add_log("WARNING: setCallback(None)!")
+                    return
+
+                cname = cb.getClass().getName()
+                low = cname.lower()
+                is_voip_cb = ("voip" in low) or ("groupcall" in low) or ("webrtc" in low)
+                if is_voip_cb or (self.plugin.is_in_call() and obj is not None and self.plugin.obj_id(obj) != self.plugin.music_session_id):
+                    self.plugin.mark_voip_session(obj)
+                    self.plugin.add_log(f"Ignored VoIP CB: {cname}")
+                    return
+
+                if self.plugin.is_in_call() or self.plugin.is_voip_session(obj):
+                    return
+
+                if obj is not None:
+                    self.plugin.session_ref = obj
+                    self.plugin.music_session_id = self.plugin.obj_id(obj)
+                self.plugin.cb_class = cname
+                self.plugin.add_log(f"setCallback({cname})")
+                self.plugin.hook_callback_class(cname)
+                return
+
+            # Для всех остальных методов: при звонке/ГС или для VoIP-сессии не вмешиваемся вообще
+            if self.plugin.is_in_call() or self.plugin.is_voip_session(obj):
+                return
+
+            if obj is not None:
+                self.plugin.session_ref = obj
+                if self.plugin.music_session_id is None:
+                    self.plugin.music_session_id = self.plugin.obj_id(obj)
+
+            if self.method_name == "setFlags" and param.args:
+                orig = int(param.args[0])
+                self.plugin.last_flags = orig
+                if self.plugin.get_setting("autofix_enabled", True) and (orig & 3) != 3:
+                    param.args[0] = orig | 3
+                    self.plugin.fixed_count += 1
+                    self.plugin.add_log(f"setFlags {orig} -> {orig | 3}")
+
+            elif self.method_name == "setPlaybackState" and param.args and param.args[0] is not None:
+                if not self.plugin.get_setting("autofix_enabled", True):
+                    return
+                state = param.args[0]
+                actions = state.getActions()
+                if (actions & ALL_ACTIONS) != ALL_ACTIONS:
+                    builder = PlaybackState.Builder(state)
+                    builder.setActions(actions | ALL_ACTIONS)
+                    param.args[0] = builder.build()
+                    self.plugin.fixed_count += 1
+
+            elif self.method_name == "setActive" and param.args:
+                if self.plugin.get_setting("autofix_enabled", True):
+                    if not param.args[0] and self.plugin.is_playing_now():
+                        param.args[0] = True
+                        self.plugin.fixed_count += 1
+                        self.plugin.add_log("Blocked setActive(False)")
+        except Exception as e:
+            self.plugin.add_log(f"MSHook err ({self.method_name}): {e}")
+
+
+class BTMediaFixPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.service_ref = None
+        self.session_ref = None
+        self.music_session_id = None
+        self.voip_session_ids = set()
+        self.voip_lifecycle_active = False
+        self.nc_call_active = False
+
+        self.service_hits = 0
+        self.receiver_hits = 0
+        self.cb_hits = 0
+        self.fixed_count = 0
+        self.last_flags = None
+        self.cb_class = "unknown (not captured yet)"
+        self.hooked_cb_classes = set()
+        self.ms_hook_status = "not tried"
+        self.logs = []
+        self._delegate = None
+        self._watched_notifs = []
+        self._voip_cls = None
+
+        try:
+            self._voip_cls = find_class(VOIP_SERVICE_CLASS)
+        except Exception:
+            self._voip_cls = None
+
+        self._install_voip_hooks()
+        self._install_hooks()
+        self._install_notif_observers()
+
+    def on_plugin_unload(self):
+        try:
+            nc = get_notification_center()
+            if self._delegate and nc:
+                for nid in self._watched_notifs:
+                    nc.removeObserver(self._delegate, nid)
+        except Exception:
+            pass
+
+    def obj_id(self, obj) -> int:
+        if obj is None:
+            return 0
+        try:
+            return int(System.identityHashCode(obj))
+        except Exception:
+            return id(obj)
+
+    def mark_voip_session(self, obj):
+        if obj is not None:
+            self.voip_session_ids.add(self.obj_id(obj))
+
+    def is_voip_session(self, obj) -> bool:
+        if obj is None:
+            return False
+        return self.obj_id(obj) in self.voip_session_ids
+
+    def add_log(self, msg: str):
+        self.logs.append(msg)
+        if len(self.logs) > 35:
+            self.logs = self.logs[-35:]
+
+    def _has_voip_instance(self) -> bool:
+        try:
+            if self._voip_cls is not None and hasattr(self._voip_cls, "getSharedInstance"):
+                return self._voip_cls.getSharedInstance() is not None
+        except Exception:
+            pass
+        return False
+
+    def get_audio_mode(self) -> int:
+        try:
+            ctx = ApplicationLoader.applicationContext
+            if ctx:
+                am = ctx.getSystemService(Context.AUDIO_SERVICE)
+                if am:
+                    return int(am.getMode())
+        except Exception:
+            pass
+        return 0
+
+    def is_in_call(self) -> bool:
+        if not self.get_setting("call_bypass_enabled", True):
+            return False
+        if self.voip_lifecycle_active or self.nc_call_active or self._has_voip_instance():
+            return True
+        if self.get_setting("check_audio_mode", True):
+            # 1=MODE_RINGTONE, 2=MODE_IN_CALL, 3=MODE_IN_COMMUNICATION
+            if self.get_audio_mode() in (1, 2, 3):
+                return True
+        return False
+
+    def is_playing_now(self) -> bool:
+        try:
+            mc = get_media_controller()
+            if not mc:
+                return False
+            return mc.getPlayingMessageObject() is not None and not mc.isMessagePaused()
+        except Exception:
+            return False
+
+    def handle_keycode(self, keycode: int) -> bool:
+        if self.is_in_call():
+            return False
+        try:
+            mc = get_media_controller()
+            if not mc:
+                return False
+            msg = mc.getPlayingMessageObject()
+            # 85=PLAY_PAUSE, 79=HEADSETHOOK, 126=PLAY, 127=PAUSE, 87=NEXT, 88=PREV
+            if keycode in (85, 79):
+                if msg:
+                    if mc.isMessagePaused():
+                        mc.playMessage(msg)
+                    else:
+                        mc.pauseMessage(msg)
+                    return True
+            elif keycode == 126 and msg:
+                mc.playMessage(msg)
+                return True
+            elif keycode == 127 and msg:
+                mc.pauseMessage(msg)
+                return True
+            elif keycode == 87 and hasattr(mc, "playNextMessage"):
+                mc.playNextMessage()
+                return True
+            elif keycode == 88 and hasattr(mc, "playPreviousMessage"):
+                mc.playPreviousMessage()
+                return True
+        except Exception as e:
+            self.add_log(f"handle_keycode err: {e}")
+        return False
+
+    def hook_callback_class(self, cname: str):
+        if not cname or cname in self.hooked_cb_classes:
+            return
+        low = cname.lower()
+        if ("voip" in low) or ("groupcall" in low) or ("webrtc" in low):
+            return
+        try:
+            cb_cls = find_class(cname)
+            if not cb_cls:
+                self.add_log(f"Callback find_class failed: {cname}")
+                return
+            self.hooked_cb_classes.add(cname)
+            for mname in (
+                "onPlay",
+                "onPause",
+                "onStop",
+                "onSkipToNext",
+                "onSkipToPrevious",
+                "onMediaButtonEvent",
+            ):
+                try:
+                    self.hook_all_methods(cb_cls, mname, _CallbackHook(self, mname))
+                except Exception:
+                    pass
+            self.add_log(f"Hooked CB: {cname}")
+        except Exception as e:
+            self.add_log(f"hook_callback_class err: {e}")
+
+    def _install_voip_hooks(self):
+        for cls_name in (VOIP_SERVICE_CLASS, VOIP_BASE_CLASS):
+            try:
+                v_cls = find_class(cls_name)
+                if v_cls:
+                    for mname in ("onCreate", "onStartCommand", "onDestroy"):
+                        try:
+                            self.hook_all_methods(v_cls, mname, _VoIPHook(self, mname))
+                        except Exception:
+                            pass
+            except Exception as e:
+                self.add_log(f"VoIP hook fail ({cls_name}): {e}")
+
+    def _install_notif_observers(self):
+        try:
+            nc = get_notification_center()
+            if not nc:
+                return
+
+            started_id = getattr(NotificationCenter, "didStartedCall", None)
+            ended_id = getattr(NotificationCenter, "didEndedCall", None)
+
+            class _NotifDelegate(dynamic_proxy(NotificationCenter.NotificationCenterDelegate)):
+                def __init__(self, plugin):
+                    super().__init__()
+                    self.plugin = plugin
+
+                def didReceivedNotification(self, notif_id, account, args):
+                    try:
+                        if started_id is not None and notif_id == started_id:
+                            self.plugin.nc_call_active = True
+                            self.plugin.add_log("Notif: didStartedCall")
+                            return
+                        if ended_id is not None and notif_id == ended_id:
+                            self.plugin.nc_call_active = False
+                            if not self.plugin._has_voip_instance():
+                                self.plugin.voip_lifecycle_active = False
+                            self.plugin.add_log("Notif: didEndedCall")
+                            return
+
+                        if self.plugin.is_in_call():
+                            return
+                        if self.plugin.get_setting("autofix_enabled", True):
+                            self.plugin.apply_fix(silent=True)
+                    except Exception as e:
+                        self.plugin.add_log(f"Notif err: {e}")
+
+            self._delegate = _NotifDelegate(self)
+            for name in ("playingMediaDidStart", "messagePlayingPlayStateChanged", "didStartedCall", "didEndedCall"):
+                nid = getattr(NotificationCenter, name, None)
+                if nid is not None:
+                    nc.addObserver(self._delegate, nid)
+                    self._watched_notifs.append(nid)
+        except Exception as e:
+            self.add_log(f"Notif observer err: {e}")
+
+    def _install_hooks(self):
+        # 1. MusicPlayerService
+        try:
+            svc_cls = find_class(SERVICE_CLASS)
+            if svc_cls:
+                j_cls = JClass.forName(SERVICE_CLASS)
+                hooked_names = []
+                for m in j_cls.getDeclaredMethods():
+                    name = m.getName()
+                    if name in ("onCreate", "onStartCommand", "onDestroy") or any(
+                        k in name.lower() for k in ("mediasession", "playback", "notification")
+                    ):
+                        if name not in hooked_names:
+                            self.hook_all_methods(svc_cls, name, _ServiceHook(self, name))
+                            hooked_names.append(name)
+                self.add_log(f"Hooked Service methods: {len(hooked_names)}")
+            else:
+                self.add_log("MusicPlayerService not found!")
+        except Exception as e:
+            self.add_log(f"Service hook fail: {e}")
+
+        # 2. MusicPlayerReceiver
+        try:
+            rcv_cls = find_class(RECEIVER_CLASS)
+            if rcv_cls:
+                self.hook_all_methods(rcv_cls, "onReceive", _ReceiverHook(self))
+                self.add_log("Hooked MusicPlayerReceiver.onReceive")
+            else:
+                self.add_log("MusicPlayerReceiver not found!")
+        except Exception as e:
+            self.add_log(f"Receiver hook fail: {e}")
+
+        # 3. android.media.session.MediaSession (с фильтрацией VoIP и режимом звонка)
+        try:
+            ms_cls = find_class("android.media.session.MediaSession")
+            if ms_cls:
+                for mname in ("setPlaybackState", "setActive", "setFlags", "setCallback"):
+                    self.hook_all_methods(ms_cls, mname, _MediaSessionHook(self, mname))
+                self.ms_hook_status = "OK"
+            else:
+                self.ms_hook_status = "class not found"
+        except Exception as e:
+            self.ms_hook_status = f"blocked ({e})"
+
+    def _find_session_in_service(self):
+        if self.service_ref is not None:
+            try:
+                cls = self.service_ref.getClass()
+                while cls is not None:
+                    for f in cls.getDeclaredFields():
+                        tname = f.getType().getName()
+                        if "MediaSession" in tname:
+                            f.setAccessible(True)
+                            val = f.get(self.service_ref)
+                            if val is not None:
+                                return val, f"{f.getName()} ({tname})"
+                    cls = cls.getSuperclass()
+            except Exception as e:
+                self.add_log(f"Field scan err: {e}")
+        if self.session_ref is not None and not self.is_voip_session(self.session_ref):
+            return self.session_ref, "hook_ref (android.media.session.MediaSession)"
+        return None, "not found"
+
+    def apply_fix(self, silent: bool = False) -> str:
+        if self.is_in_call():
+            msg = "Идёт звонок или ГС — плагин на паузе."
+            if not silent:
+                BulletinHelper.show_info(msg)
+            return msg
+
+        session, desc = self._find_session_in_service()
+        if session is None:
+            msg = "MediaSession не найдена (сначала включи любой трек в AyuGram)."
+            if not silent:
+                BulletinHelper.show_info(msg)
+            return msg
+
+        if self.is_voip_session(session):
+            return "VoIP-сессия пропущена."
+
+        applied = []
+        try:
+            real_session = session
+            if hasattr(session, "getMediaSession"):
+                inner = session.getMediaSession()
+                if inner is not None:
+                    real_session = inner
+
+            if hasattr(real_session, "setFlags"):
+                real_session.setFlags(3)
+                applied.append("setFlags(3)")
+
+            if hasattr(real_session, "isActive") and not real_session.isActive():
+                real_session.setActive(True)
+                applied.append("setActive(True)")
+
+            ctrl = real_session.getController() if hasattr(real_session, "getController") else None
+            state = ctrl.getPlaybackState() if ctrl else None
+            if state is not None:
+                actions = state.getActions()
+                if (actions & ALL_ACTIONS) != ALL_ACTIONS:
+                    b = PlaybackState.Builder(state)
+                    b.setActions(actions | ALL_ACTIONS)
+                    real_session.setPlaybackState(b.build())
+                    applied.append("PlaybackState")
+            else:
+                b = PlaybackState.Builder()
+                st_val = (
+                    getattr(PlaybackState, "STATE_PLAYING", 3)
+                    if self.is_playing_now()
+                    else getattr(PlaybackState, "STATE_PAUSED", 2)
+                )
+                b.setState(st_val, 0, 1.0)
+                b.setActions(ALL_ACTIONS)
+                real_session.setPlaybackState(b.build())
+                applied.append("new PlaybackState")
+
+            if self.get_setting("fix_receiver", False) and hasattr(real_session, "setMediaButtonReceiver"):
+                ctx = ApplicationLoader.applicationContext
+                if ctx:
+                    intent = Intent("android.intent.action.MEDIA_BUTTON")
+                    intent.setComponent(ComponentName(ctx.getPackageName(), RECEIVER_CLASS))
+                    flags = (1 << 27) | ((1 << 25) if Build.VERSION.SDK_INT >= 31 else 0)
+                    pi = PendingIntent.getBroadcast(ctx, 0, intent, flags)
+                    real_session.setMediaButtonReceiver(pi)
+                    applied.append("MediaButtonReceiver")
+
+            if applied:
+                self.fixed_count += 1
+                self.add_log("Fix: " + ", ".join(applied))
+            res = "Применено: " + (", ".join(applied) if applied else "всё уже активно")
+        except Exception as e:
+            res = f"Ошибка фикса: {e}"
+            self.add_log(res)
+
+        if not silent:
+            BulletinHelper.show_info(res)
+        return res
+
+    def build_report(self) -> str:
+        lines = []
+        lines.append("=== BT Media Diag v1.0.4 ===")
+        lines.append(
+            f"inCall: {self.is_in_call()} (voip={self._has_voip_instance()}, "
+            f"life={self.voip_lifecycle_active}, audioMode={self.get_audio_mode()})"
+        )
+        lines.append(f"isPlaying(MC): {self.is_playing_now()}")
+        lines.append(f"Service: {self.service_ref is not None} (hits={self.service_hits})")
+        lines.append(f"Receiver hits: {self.receiver_hits} | CB hits: {self.cb_hits}")
+        lines.append(f"CB class: {self.cb_class}")
+        lines.append(f"Ignored VoIP sessions: {len(self.voip_session_ids)}")
+        lines.append(f"Last flags: {self.last_flags}")
+        lines.append(f"MS hook: {self.ms_hook_status} | Fixes: {self.fixed_count}")
+
+        session, desc = self._find_session_in_service()
+        lines.append(f"Session: {desc}")
+        if session is not None:
+            try:
+                real_session = session
+                if hasattr(session, "getMediaSession"):
+                    inner = session.getMediaSession()
+                    if inner is not None:
+                        real_session = inner
+                active = real_session.isActive() if hasattr(real_session, "isActive") else "?"
+                lines.append(f"isActive(): {active}")
+                ctrl = real_session.getController() if hasattr(real_session, "getController") else None
+                state = ctrl.getPlaybackState() if ctrl else None
+                if state is not None:
+                    acts = state.getActions()
+                    lines.append(f"State={state.getState()}, actions=0x{acts:x}")
+                else:
+                    lines.append("PlaybackState: None")
+            except Exception as e:
+                lines.append(f"Inspect err: {e}")
+
+        lines.append("--- Last logs ---")
+        lines.extend(self.logs[-12:] if self.logs else ["(пусто)"])
+        return "\n".join(lines)
+
+    def _copy_text(self, text: str):
+        try:
+            ctx = ApplicationLoader.applicationContext
+            cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+            cm.setPrimaryClip(ClipData.newPlainText("bt_media_diag", text))
+            BulletinHelper.show_success("Отчёт скопирован в буфер обмена")
+        except Exception as e:
+            BulletinHelper.show_error(f"Не удалось скопировать: {e}")
+
+    def _on_manual_fix_click(self, view=None):
+        self.apply_fix(silent=False)
+
+    def _on_diag_click(self, view=None):
+        report = self.build_report()
+
+        def _show():
+            frag = get_last_fragment()
+            act = frag.getParentActivity() if frag else None
+            if not act:
+                self._copy_text(report)
+                return
+            b = AlertDialogBuilder(act)
+            b.set_title("Диагностика Bluetooth / MediaSession")
+            b.set_message(report)
+            b.set_positive_button("Применить фикс", lambda dlg, w: (dlg.dismiss(), self.apply_fix(silent=False)))
+            b.set_negative_button("Скопировать", lambda dlg, w: (dlg.dismiss(), self._copy_text(report)))
+            b.show()
+
+        run_on_ui_thread(_show)
+
+    def create_settings(self) -> List[Any]:
+        return [
+            Header(text="Настройки фикса"),
+            Switch(
+                key="autofix_enabled",
+                text="Автофикс MediaSession",
+                default=True,
+                subtext="Автоматически ставит setFlags(3), setActive(True) и все кнопки PlaybackState",
+            ),
+            Switch(
+                key="force_cb",
+                text="Перехватывать отклонённые нажатия",
+                default=True,
+                subtext="Если Callback вернул false на нажатие наушников, сам вызывает MediaController",
+            ),
+            Switch(
+                key="fix_receiver",
+                text="Привязывать MediaButtonReceiver",
+                default=False,
+                subtext="Направляет MEDIA_BUTTON в MusicPlayerReceiver (попробуй включить, если всё ещё 0 реакции)",
+            ),
+            Divider(),
+            Header(text="Защита звонков и ГС"),
+            Switch(
+                key="call_bypass_enabled",
+                text="Отключать фикс во время звонков и ГС",
+                default=True,
+                subtext="Ставит плагин на паузу при звонке или входе в голосовой чат и не трогает VoIP MediaSession",
+            ),
+            Switch(
+                key="check_audio_mode",
+                text="Учитывать режим связи Android (AudioMode)",
+                default=True,
+                subtext="Отключает фикс, если система в режиме звонка/связи (выключи, если кнопки не вернутся после звонка)",
+            ),
+            Divider(),
+            Header(text="Проверка"),
+            Text(
+                text="Применить фикс прямо сейчас",
+                subtext="Нажми во время проигрывания трека",
+                on_click=self._on_manual_fix_click,
+            ),
+            Text(
+                text="Диагностика MediaSession и логи",
+                subtext="Включи музыку, нажми кнопки на наушниках и открой отчёт",
+                on_click=self._on_diag_click,
+            ),
+        ]
